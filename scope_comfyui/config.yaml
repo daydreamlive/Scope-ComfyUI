@@ -1,0 +1,28 @@
+# ComfyUI plugin configuration for Daydream Scope.
+#
+# This file configures how the embedded ComfyUI execution engine finds
+# custom nodes, models, and other resources.
+
+# Primary ComfyUI workspace path. ComfyUI will look for subdirectories:
+#   {base_path}/custom_nodes/   - custom node packages
+#   {base_path}/models/         - model files (checkpoints, loras, vae, etc.)
+#   {base_path}/input/          - input files
+#   {base_path}/output/         - output files (SaveImage, etc.)
+# base_path: C:\_dev\comfy\ComfyUI
+
+# Additional base paths to search for custom_nodes/ and models/.
+# Each entry is scanned for the same subdirectory structure as base_path.
+# base_paths:
+#   - /path/to/another/comfyui/workspace
+#   - /path/to/shared/models
+
+# Extra model path config files (ComfyUI YAML format).
+# These allow fine-grained control over where specific model types are found.
+# See: https://github.com/comfyanonymous/ComfyUI/blob/master/extra_model_paths.yaml.example
+extra_model_paths_config:
+  - C:\_dev\comfy\ComfyUI\extra_model_paths.yaml
+
+# Custom node filtering.
+# disable_all_custom_nodes: false
+# whitelist_custom_nodes: []    # only load these (when disable_all is true)
+# blacklist_custom_nodes: []    # never load these (supports glob patterns)

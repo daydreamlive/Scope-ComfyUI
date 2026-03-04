@@ -1,0 +1,81 @@
+[project]
+name = "scope-comfyui"
+version = "0.1.0"
+description = "ComfyUI workflow integration for Daydream Scope"
+requires-python = ">=3.12"
+license = "AGPL-3.0-or-later"
+
+# ComfyUI itself is installed separately with --no-deps to avoid its full
+# dependency tree (700+ transitive packages including jax, flax, lightning,
+# openai, anthropic, matrix-nio, etc.) and to prevent conflicts with Scope's
+# pinned torch/torchvision versions.
+#
+# The hiddenswitch fork adds many deps beyond upstream ComfyUI: the entire
+# OpenTelemetry stack, comfyui_manager, openai, anthropic, jax, flax,
+# lightning, matrix-nio, scikit-learn, etc. Upstream ComfyUI's actual
+# execution engine deps are much smaller (see requirements.txt in
+# comfyanonymous/ComfyUI).
+#
+# Install comfyui (--no-deps, pinned to a known-good commit):
+#   uv pip install --no-deps "comfyui @ git+https://github.com/hiddenswitch/ComfyUI.git@87606c5"
+#
+# Then install this plugin (which pulls in the remaining execution deps):
+#   uv pip install -e notes/scope_plugins/scope-comfyui
+#
+# Already provided by Scope's environment (DO NOT duplicate here):
+#   torch, torchvision, torchaudio, numpy, einops, transformers, tokenizers,
+#   safetensors, aiohttp, yarl, pyyaml, Pillow, scipy, tqdm, psutil, pydantic,
+#   diffusers, accelerate, peft, huggingface_hub, requests, av
+dependencies = [
+    # --- Upstream ComfyUI execution deps not in Scope ---
+    "torchsde>=0.2.6",
+    "sentencepiece",
+    "jaxtyping",
+    "opencv-python",
+
+    # --- hiddenswitch fork hard deps (imported in execution path) ---
+    # EmbeddedComfyClient imports opentelemetry for tracing spans
+    "opentelemetry-api",
+    "opentelemetry-sdk",
+    "opentelemetry-exporter-otlp",
+    "opentelemetry-instrumentation",
+    "opentelemetry-instrumentation-aio-pika",
+    "opentelemetry-instrumentation-aiohttp-server",
+    "opentelemetry-instrumentation-aiohttp-client",
+    "opentelemetry-instrumentation-requests",
+    "opentelemetry-instrumentation-urllib3",
+    "opentelemetry-processor-baggage",
+    # Internal ComfyUI modules use these
+    "frozendict>=2.3.6",
+    "lazy-object-proxy",
+    "lazy_loader>=0.3",
+    "aiofiles>=23.1.0",
+    "aio-pika",
+    "pebble",
+    "configargparse",
+    "requests-cache",
+    "natsort",
+    # comfy-kitchen and comfy-aimdo are required by the fork's node system
+    "comfy-kitchen>=0.2.7",
+    "comfy-aimdo>=0.1.7",
+    # ComfyUI's caching/history system
+    "alembic",
+    "SQLAlchemy",
+
+    # --- Commonly needed by workflows (non-essential but typical) ---
+    "kornia>=0.7.1",
+    "spandrel>=0.3.4",
+    "scikit-image",
+    "joblib",
+    "vtracer",
+]
+
+[project.entry-points."scope"]
+scope_comfyui = "scope_comfyui.plugin"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
