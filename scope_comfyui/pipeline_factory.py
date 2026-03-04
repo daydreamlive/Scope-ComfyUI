@@ -11,6 +11,7 @@ import logging
 import threading
 import time
 from concurrent.futures import Future
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -19,13 +20,96 @@ from scope.core.pipelines.interface import Pipeline, Requirements
 
 from .flatten import build_prompt_template, render_prompt
 from .image_io import comfyui_to_scope_output, scope_frame_to_hwc
-from .tensor_bridge import ScopeTensorImage, ScopeTensorOutput, cleanup_tensors
+from .tensor_bridge import (
+    ScopeFloatInput,
+    ScopeTensorAudioInput,
+    ScopeTensorAudioOutput,
+    ScopeTensorImage,
+    ScopeTensorOutput,
+    cleanup_tensors,
+)
 from .workflow_parser import ParsedWorkflow
 
 if TYPE_CHECKING:
     from scope.core.pipelines.base_schema import BasePipelineConfig
 
 logger = logging.getLogger(__name__)
+
+# Directory where audio pipelines write WAV output for external consumers.
+AUDIO_OUTPUT_DIR = Path.home() / ".daydream-scope" / "audio-output"
+
+
+def _write_audio_wav(waveform: torch.Tensor, sample_rate: int, output_dir: Path) -> Path:
+    """Write audio waveform to WAV file with atomic rename.
+
+    Args:
+        waveform: Audio tensor of shape (B, C, S) or (C, S).
+        sample_rate: Sample rate in Hz.
+        output_dir: Directory to write the WAV file.
+
+    Returns:
+        Path to the written WAV file.
+    """
+    import scipy.io.wavfile
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    dest = output_dir / "latest.wav"
+    tmp = dest.with_suffix(".tmp")
+
+    # Normalize to (S, C) numpy array
+    audio = waveform.detach().cpu().float()
+    if audio.ndim == 3:
+        audio = audio[0]  # (B, C, S) -> (C, S)
+    if audio.ndim == 2:
+        audio = audio.T  # (C, S) -> (S, C)
+    # Clamp to [-1, 1]
+    audio = audio.clamp(-1.0, 1.0).numpy()
+
+    scipy.io.wavfile.write(str(tmp), sample_rate, audio)
+    tmp.replace(dest)
+    logger.info("Wrote audio output to %s (%d Hz)", dest, sample_rate)
+    return dest
+
+
+def _prepare_audio_input(audio_input_path: str | None) -> dict | None:
+    """Load a WAV file and return a ComfyUI AUDIO dict.
+
+    Args:
+        audio_input_path: Path to a WAV file, or None/empty.
+
+    Returns:
+        Dict with "waveform" (Tensor) and "sample_rate" (int), or None.
+    """
+    if not audio_input_path:
+        return None
+    path = Path(audio_input_path)
+    if not path.is_file():
+        logger.warning("Audio input file not found: %s", path)
+        return None
+    try:
+        import scipy.io.wavfile
+
+        sample_rate, data = scipy.io.wavfile.read(str(path))
+        audio_tensor = torch.from_numpy(data).float()
+        # Normalize int16/int32 to [-1, 1]
+        if data.dtype.kind == "i":
+            audio_tensor = audio_tensor / (2 ** (data.dtype.itemsize * 8 - 1))
+        # Shape: (S,) or (S, C) -> (1, C, S)
+        if audio_tensor.ndim == 1:
+            audio_tensor = audio_tensor.unsqueeze(0).unsqueeze(0)  # (1, 1, S)
+        else:
+            audio_tensor = audio_tensor.T.unsqueeze(0)  # (S, C) -> (C, S) -> (1, C, S)
+        return {"waveform": audio_tensor, "sample_rate": sample_rate}
+    except Exception:
+        logger.warning("Failed to load audio input: %s", path, exc_info=True)
+        return None
+
+
+def _prepare_float_input(float_values: list[float] | None) -> list[float] | None:
+    """Passthrough wrapper for float curve values."""
+    if not float_values:
+        return None
+    return float_values
 
 
 def _run_event_loop(loop: asyncio.AbstractEventLoop) -> None:
@@ -65,6 +149,7 @@ def create_pipeline_class(
 
         def __init__(self, **kwargs: Any):
             self._parsed = _parsed
+            self._is_audio = _parsed.output_type == "audio"
             self._client = None
             self._client_cm = None
             self._event_loop: asyncio.AbstractEventLoop | None = None
@@ -75,6 +160,7 @@ def create_pipeline_class(
 
             # Execution cache state
             self._cached_frames: torch.Tensor | None = None
+            self._cached_audio: dict | None = None  # {"waveform": Tensor, "sample_rate": int}
             self._frame_index: int = 0
             self._last_widget_values: dict[str, Any] | None = None
             self._last_generation_trigger: int | None = None
@@ -89,13 +175,63 @@ def create_pipeline_class(
             self._setup_event_loop()
             self._setup_client()
 
-            # Build ExportedNodes for ScopeTensorImage so it's visible
-            # in ComfyUI's executor threads via context_add_custom_nodes.
+            # Build ExportedNodes so all registered ComfyUI node classes
+            # (including custom nodes from the configured base_path) plus
+            # Scope's bridge nodes are visible in executor threads.
             from comfy.nodes.package_typing import ExportedNodes
 
             self._custom_nodes = ExportedNodes()
+
+            # Copy all globally-loaded node classes into the execution context
+            try:
+                from comfy.nodes_context import get_nodes
+
+                for name, cls in get_nodes().NODE_CLASS_MAPPINGS.items():
+                    self._custom_nodes.NODE_CLASS_MAPPINGS[name] = cls
+            except Exception:
+                pass
+
+            # Load custom nodes from the workspace custom_nodes directory.
+            # This requires the vanilla environment shims (folder_paths,
+            # nodes, etc. as top-level modules) to be set up first, then
+            # scanning and importing each custom_nodes/ package.
+            if _comfyui_config is not None:
+                try:
+                    from comfy_compatibility.vanilla import (
+                        prepare_vanilla_environment,
+                    )
+                    from comfy.nodes.vanilla_node_importing import (
+                        _vanilla_load_custom_nodes_2,
+                    )
+
+                    prepare_vanilla_environment()
+                    cwd = getattr(_comfyui_config, "cwd", None)
+                    if cwd:
+                        import os
+
+                        custom_nodes_dir = os.path.join(cwd, "custom_nodes")
+                        if os.path.isdir(custom_nodes_dir):
+                            loaded = _vanilla_load_custom_nodes_2(
+                                [custom_nodes_dir]
+                            )
+                            self._custom_nodes.update(loaded)
+                            logger.info(
+                                "Loaded %d custom node classes from %s",
+                                len(loaded.NODE_CLASS_MAPPINGS),
+                                custom_nodes_dir,
+                            )
+                except Exception:
+                    logger.warning(
+                        "Failed to load workspace custom nodes",
+                        exc_info=True,
+                    )
+
+            # Register Scope tensor bridge nodes (overwrite if already present)
             self._custom_nodes.NODE_CLASS_MAPPINGS["ScopeTensorImage"] = ScopeTensorImage
             self._custom_nodes.NODE_CLASS_MAPPINGS["ScopeTensorOutput"] = ScopeTensorOutput
+            self._custom_nodes.NODE_CLASS_MAPPINGS["ScopeTensorAudioOutput"] = ScopeTensorAudioOutput
+            self._custom_nodes.NODE_CLASS_MAPPINGS["ScopeTensorAudioInput"] = ScopeTensorAudioInput
+            self._custom_nodes.NODE_CLASS_MAPPINGS["ScopeFloatInput"] = ScopeFloatInput
 
             # Pre-build the static prompt template (after client setup
             # ensures ComfyUI node classes are available for INPUT_TYPES).
@@ -222,17 +358,23 @@ def create_pipeline_class(
             self,
             widget_values: dict[str, Any],
             input_images: dict[str, torch.Tensor] | None,
-        ) -> torch.Tensor:
+            input_audio: dict | None = None,
+            input_floats: list[float] | None = None,
+        ) -> torch.Tensor | dict:
             """Render prompt, execute, extract output, and clean up tensors.
 
             Returns:
-                Output tensor of shape (N, H, W, C) float32.
+                For video: output tensor of shape (N, H, W, C) float32.
+                For audio: dict with "waveform" tensor and "sample_rate" int.
             """
             prompt, output_node_id, tensor_ids = render_prompt(
-                self._prompt_template, self._parsed, widget_values, input_images
+                self._prompt_template, self._parsed, widget_values, input_images,
+                input_audio, input_floats,
             )
             try:
                 outputs = self._execute_prompt(prompt, output_node_id)
+                if self._is_audio:
+                    return self._extract_audio_output(outputs, output_node_id)
                 return self._extract_output(outputs, output_node_id)
             finally:
                 cleanup_tensors(tensor_ids)
@@ -343,10 +485,55 @@ def create_pipeline_class(
             self._last_frame_time = None
             self._has_completed_cycle = False
 
+        def _call_audio(self, **kwargs: Any) -> dict:
+            """Execute an audio pipeline workflow.
+
+            Audio pipelines use on_demand caching: generate once, cache the
+            result, and re-execute only when params change. Each call returns
+            a static dummy video frame (waveform visualization placeholder)
+            while the actual audio is written to disk for the middleware.
+
+            Returns:
+                Dict with "video" containing a single black frame.
+            """
+            generation_trigger = kwargs.get("generation_trigger", 0)
+            widget_values = self._collect_widget_values(kwargs)
+
+            if (
+                self._cached_audio is not None
+                and not self._has_params_changed(widget_values, generation_trigger)
+            ):
+                # Return cached dummy frame
+                return {"video": self._cached_frames}
+
+            # Prepare audio and float inputs if provided
+            input_audio = _prepare_audio_input(kwargs.get("audio_input_path"))
+            input_floats = _prepare_float_input(kwargs.get("float_values"))
+
+            # Execute and get audio output
+            audio_result = self._execute_and_extract(
+                widget_values, None, input_audio, input_floats
+            )
+
+            # Write WAV to disk for middleware consumption
+            waveform = audio_result["waveform"]
+            sample_rate = audio_result["sample_rate"]
+            _write_audio_wav(waveform, sample_rate, AUDIO_OUTPUT_DIR)
+
+            # Cache the audio result and a dummy video frame
+            self._cached_audio = audio_result
+            self._cached_frames = torch.zeros(1, 64, 64, 3, dtype=torch.float32)
+            self._last_widget_values = widget_values.copy()
+            self._last_generation_trigger = generation_trigger
+
+            return {"video": self._cached_frames}
+
         def __call__(self, **kwargs: Any) -> dict:
             """Execute the ComfyUI workflow.
 
-            Behavior depends on execution_mode:
+            For audio pipelines, delegates to _call_audio().
+
+            For video pipelines, behavior depends on execution_mode:
             - continuous: execute every call, return full result
             - on_demand: execute only on param/trigger change, cache and loop
             - continuous_on_demand: like on_demand with background pre-fetching
@@ -358,6 +545,9 @@ def create_pipeline_class(
             Returns:
                 Dict with "video" containing output frames in [0, 1] range.
             """
+            if self._is_audio:
+                return self._call_audio(**kwargs)
+
             video = kwargs.get("video")
             execution_mode = kwargs.get("execution_mode", "continuous")
             generation_trigger = kwargs.get("generation_trigger", 0)
@@ -479,6 +669,52 @@ def create_pipeline_class(
                 output_node_id,
             )
             return torch.zeros(1, 512, 512, 3, dtype=torch.float32)
+
+        def _extract_audio_output(
+            self, outputs: dict, output_node_id: str
+        ) -> dict:
+            """Extract audio output from ComfyUI execution results.
+
+            Returns:
+                Dict with "waveform" (Tensor) and "sample_rate" (int).
+            """
+            node_output = outputs.get(output_node_id, {})
+
+            # ScopeTensorAudioOutput returns {"audio": [audio_dict]}
+            if "audio" in node_output:
+                audio = node_output["audio"]
+                if isinstance(audio, list) and audio:
+                    audio = audio[0]
+                if isinstance(audio, dict) and "waveform" in audio:
+                    return {
+                        "waveform": audio["waveform"],
+                        "sample_rate": audio["sample_rate"],
+                    }
+
+            # Fallback: search all outputs for audio-shaped dicts
+            for key, value in node_output.items():
+                if isinstance(value, dict) and "waveform" in value:
+                    return {
+                        "waveform": value["waveform"],
+                        "sample_rate": value["sample_rate"],
+                    }
+                if isinstance(value, list) and value:
+                    item = value[0]
+                    if isinstance(item, dict) and "waveform" in item:
+                        return {
+                            "waveform": item["waveform"],
+                            "sample_rate": item["sample_rate"],
+                        }
+
+            logger.warning(
+                "No audio output found for node %s",
+                output_node_id,
+            )
+            # Return silence
+            return {
+                "waveform": torch.zeros(1, 1, 44100, dtype=torch.float32),
+                "sample_rate": 44100,
+            }
 
         def __del__(self) -> None:
             """Clean up prefetch state, client context, and event loop."""

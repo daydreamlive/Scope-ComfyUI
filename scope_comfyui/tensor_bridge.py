@@ -7,6 +7,8 @@ Custom nodes:
 - ScopeTensorImage: input node that pops tensors from the registry.
 - ScopeTensorOutput: output node that returns image tensors in-memory
   (replaces PreviewImage/SaveImage to avoid disk I/O).
+- ScopeTensorAudioOutput: output node that returns audio tensors in-memory
+  (captures AUDIO type output from nodes like AceStep).
 """
 
 import logging
@@ -20,16 +22,16 @@ logger = logging.getLogger(__name__)
 # Tensor registry
 # ---------------------------------------------------------------------------
 
-_tensor_store: dict[str, torch.Tensor] = {}
+_tensor_store: dict[str, Any] = {}
 
 
-def store_tensor(tensor_id: str, tensor: torch.Tensor) -> None:
-    """Store a tensor in the registry under the given ID."""
-    _tensor_store[tensor_id] = tensor
+def store_tensor(tensor_id: str, value: Any) -> None:
+    """Store a value in the registry under the given ID."""
+    _tensor_store[tensor_id] = value
 
 
-def pop_tensor(tensor_id: str) -> torch.Tensor:
-    """Remove and return a tensor from the registry.
+def pop_tensor(tensor_id: str) -> Any:
+    """Remove and return a value from the registry.
 
     Raises:
         KeyError: If the tensor_id is not found.
@@ -106,3 +108,83 @@ class ScopeTensorOutput:
         # Wrap in a list so ComfyUI's ui-flattening step
         # ([y for x in uis for y in x[k]]) preserves the tensor intact.
         return {"ui": {"images": [images]}}
+
+
+class ScopeTensorAudioInput:
+    """ComfyUI node that loads an audio dict from the in-memory registry.
+
+    Returns the ComfyUI AUDIO type: {"waveform": Tensor(B,C,S), "sample_rate": int}.
+    """
+
+    CATEGORY = "scope"
+    FUNCTION = "execute"
+    RETURN_TYPES = ("AUDIO",)
+    OUTPUT_NODE = False
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "tensor_id": ("STRING",),
+            }
+        }
+
+    @classmethod
+    def IS_CHANGED(cls, tensor_id: str) -> str:
+        return tensor_id
+
+    def execute(self, tensor_id: str) -> tuple[dict]:
+        audio = pop_tensor(tensor_id)
+        return (audio,)
+
+
+class ScopeFloatInput:
+    """ComfyUI node that loads a float value from the in-memory registry."""
+
+    CATEGORY = "scope"
+    FUNCTION = "execute"
+    RETURN_TYPES = ("FLOAT",)
+    OUTPUT_NODE = False
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "tensor_id": ("STRING",),
+            }
+        }
+
+    @classmethod
+    def IS_CHANGED(cls, tensor_id: str) -> str:
+        return tensor_id
+
+    def execute(self, tensor_id: str) -> tuple[list[float]]:
+        value = pop_tensor(tensor_id)
+        return (value,)
+
+
+class ScopeTensorAudioOutput:
+    """ComfyUI OUTPUT_NODE that captures audio tensors in-memory.
+
+    Accepts the ComfyUI AUDIO type (dict with "waveform" tensor and
+    "sample_rate" int) and returns it through the ui dict so it stays
+    in-process without disk I/O.
+    """
+
+    CATEGORY = "scope"
+    FUNCTION = "execute"
+    RETURN_TYPES = ()
+    OUTPUT_NODE = True
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "audio": ("AUDIO",),
+            }
+        }
+
+    def execute(self, audio: dict) -> dict:
+        # audio is {"waveform": Tensor(B, C, S), "sample_rate": int}
+        # Wrap in a list to prevent ComfyUI's ui-flattening from breaking it.
+        return {"ui": {"audio": [audio]}}

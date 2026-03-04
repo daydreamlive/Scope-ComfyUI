@@ -19,10 +19,19 @@ def _ensure_nodes_loaded():
         mappings = get_nodes().NODE_CLASS_MAPPINGS
         logger.info("ComfyUI nodes loaded: %d classes available", len(mappings))
 
-        from .tensor_bridge import ScopeTensorImage, ScopeTensorOutput
+        from .tensor_bridge import (
+            ScopeFloatInput,
+            ScopeTensorAudioInput,
+            ScopeTensorAudioOutput,
+            ScopeTensorImage,
+            ScopeTensorOutput,
+        )
 
         mappings["ScopeTensorImage"] = ScopeTensorImage
         mappings["ScopeTensorOutput"] = ScopeTensorOutput
+        mappings["ScopeTensorAudioOutput"] = ScopeTensorAudioOutput
+        mappings["ScopeTensorAudioInput"] = ScopeTensorAudioInput
+        mappings["ScopeFloatInput"] = ScopeFloatInput
         logger.info("Registered Scope tensor bridge nodes")
     except ImportError:
         logger.debug("ComfyUI not available; node type resolution will be skipped")

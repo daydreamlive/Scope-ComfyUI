@@ -11,7 +11,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +21,8 @@ OUTPUT_NODE_ID = -20
 
 # ComfyUI type string constants
 IMAGE_TYPE = "IMAGE"
+AUDIO_TYPE = "AUDIO"
+FLOAT_TYPE = "FLOAT"
 
 # Node types that represent image inputs to be replaced at runtime
 LOAD_IMAGE_NODE_TYPE = "LoadImage"
@@ -67,6 +69,9 @@ class SubgraphInfo:
     links: list[dict] = field(default_factory=list)
     has_image_input: bool = False
     has_image_output: bool = False
+    has_audio_output: bool = False
+    has_audio_input: bool = False
+    has_float_input: bool = False
 
 
 @dataclass
@@ -79,6 +84,7 @@ class ParsedWorkflow:
     promoted_widgets: list[PromotedWidget]
     image_input_nodes: list[ImageInputNode]
     raw_workflow: dict
+    output_type: Literal["video", "audio"] = "video"
 
     @property
     def non_image_widgets(self) -> list[PromotedWidget]:
@@ -117,6 +123,9 @@ def _extract_subgraph_info(subgraph_def: dict) -> SubgraphInfo:
 
     has_image_input = any(inp.get("type") == IMAGE_TYPE for inp in inputs)
     has_image_output = any(out.get("type") == IMAGE_TYPE for out in outputs)
+    has_audio_output = any(out.get("type") == AUDIO_TYPE for out in outputs)
+    has_audio_input = any(inp.get("type") == AUDIO_TYPE for inp in inputs)
+    has_float_input = any(inp.get("type") == FLOAT_TYPE for inp in inputs)
 
     return SubgraphInfo(
         id=subgraph_def.get("id", ""),
@@ -127,6 +136,9 @@ def _extract_subgraph_info(subgraph_def: dict) -> SubgraphInfo:
         links=subgraph_def.get("links", []),
         has_image_input=has_image_input,
         has_image_output=has_image_output,
+        has_audio_output=has_audio_output,
+        has_audio_input=has_audio_input,
+        has_float_input=has_float_input,
     )
 
 
@@ -413,6 +425,11 @@ def parse_workflow(workflow_path: Path) -> ParsedWorkflow:
 
     pipeline_id = _sanitize_pipeline_id(workflow_name)
 
+    # Determine output type from subgraph outputs
+    output_type: Literal["video", "audio"] = (
+        "audio" if subgraph.has_audio_output else "video"
+    )
+
     return ParsedWorkflow(
         workflow_name=workflow_name,
         pipeline_id=pipeline_id,
@@ -420,4 +437,5 @@ def parse_workflow(workflow_path: Path) -> ParsedWorkflow:
         promoted_widgets=promoted_widgets,
         image_input_nodes=image_input_nodes,
         raw_workflow=workflow,
+        output_type=output_type,
     )

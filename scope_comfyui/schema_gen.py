@@ -108,12 +108,19 @@ def generate_config_class(parsed: ParsedWorkflow) -> type[BasePipelineConfig]:
 
     # Determine if this is a video-mode workflow (has image inputs)
     is_video_mode = parsed.subgraph.has_image_input or bool(parsed.image_input_nodes)
+    is_audio = parsed.output_type == "audio"
 
     # Execution mode: controls how the ComfyUI workflow is executed each frame.
     # - continuous: execute every __call__ (original behavior, default for video)
     # - on_demand: execute only when params/trigger change, cache and loop output
     # - continuous_on_demand: like on_demand but pre-fetches next batch in background
-    default_execution_mode = "continuous" if is_video_mode else "on_demand"
+    # Audio pipelines always use on_demand (generate once, cache result).
+    if is_audio:
+        default_execution_mode = "on_demand"
+    elif is_video_mode:
+        default_execution_mode = "continuous"
+    else:
+        default_execution_mode = "on_demand"
     field_definitions["execution_mode"] = (
         Literal["continuous", "on_demand", "continuous_on_demand"],
         Field(
@@ -138,31 +145,54 @@ def generate_config_class(parsed: ParsedWorkflow) -> type[BasePipelineConfig]:
         ),
     )
 
-    # Playback FPS: controls how fast cached frames are served in on_demand
-    # and continuous_on_demand modes. Ignored in continuous mode.
-    field_definitions["playback_fps"] = (
-        float,
-        Field(
-            default=30.0,
-            ge=1.0,
-            le=120.0,
-            description="Frame rate for serving cached output in on_demand and continuous_on_demand modes",
-            json_schema_extra=ui_field_config(order=-1, label="Playback FPS"),
-        ),
-    )
+    # Audio/float input fields for pipelines that have them
+    if parsed.subgraph.has_audio_input:
+        field_definitions["audio_input_path"] = (
+            str,
+            Field(
+                default="",
+                description="Path to audio source WAV file",
+                json_schema_extra=ui_field_config(order=-5, label="Audio Source"),
+            ),
+        )
+    if parsed.subgraph.has_float_input:
+        field_definitions["float_values"] = (
+            list[float],
+            Field(
+                default_factory=list,
+                description="Float curve values (sampled at 25fps)",
+                json_schema_extra=ui_field_config(order=-4, label="Float Curve"),
+            ),
+        )
 
-    # Prefetch queue depth: how many batches to pre-generate ahead in
-    # continuous_on_demand mode. Only relevant in that mode.
-    field_definitions["prefetch_queue_depth"] = (
-        int,
-        Field(
-            default=1,
-            ge=1,
-            le=4,
-            description="Number of batches to pre-generate ahead in continuous_on_demand mode",
-            json_schema_extra=ui_field_config(order=0, label="Prefetch Queue Depth"),
-        ),
-    )
+    # Playback FPS and prefetch are only relevant for video pipelines.
+    # Audio pipelines produce a single output per generation, not frames.
+    if not is_audio:
+        # Playback FPS: controls how fast cached frames are served in on_demand
+        # and continuous_on_demand modes. Ignored in continuous mode.
+        field_definitions["playback_fps"] = (
+            float,
+            Field(
+                default=30.0,
+                ge=1.0,
+                le=120.0,
+                description="Frame rate for serving cached output in on_demand and continuous_on_demand modes",
+                json_schema_extra=ui_field_config(order=-1, label="Playback FPS"),
+            ),
+        )
+
+        # Prefetch queue depth: how many batches to pre-generate ahead in
+        # continuous_on_demand mode. Only relevant in that mode.
+        field_definitions["prefetch_queue_depth"] = (
+            int,
+            Field(
+                default=1,
+                ge=1,
+                le=4,
+                description="Number of batches to pre-generate ahead in continuous_on_demand mode",
+                json_schema_extra=ui_field_config(order=0, label="Prefetch Queue Depth"),
+            ),
+        )
 
     # Create a safe class name from the workflow name
     class_name = "".join(
@@ -187,12 +217,16 @@ def generate_config_class(parsed: ParsedWorkflow) -> type[BasePipelineConfig]:
     config_class.pipeline_name = parsed.workflow_name
     config_class.pipeline_description = f"ComfyUI workflow: {parsed.workflow_name}"
     config_class.supports_prompts = has_string_widget
+    config_class.output_type = parsed.output_type
 
     # Determine modes based on IMAGE inputs/outputs.
     # has_image_input is True when the subgraph has InputNode connections
     # with IMAGE type OR when LoadImage nodes have promoted widgets
     # (indicating runtime frame injection).
-    if is_video_mode:
+    # Audio pipelines use text mode (no video input needed).
+    if is_audio:
+        modes = {"text": ModeDefaults(default=True)}
+    elif is_video_mode:
         modes = {"video": ModeDefaults(default=True)}
     else:
         modes = {"text": ModeDefaults(default=True)}

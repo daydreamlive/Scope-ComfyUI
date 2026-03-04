@@ -24,6 +24,8 @@ import torch
 
 from .tensor_bridge import store_tensor
 from .workflow_parser import (
+    AUDIO_TYPE,
+    FLOAT_TYPE,
     IMAGE_TYPE,
     INPUT_NODE_ID,
     OUTPUT_NODE_ID,
@@ -137,6 +139,73 @@ def _build_link_map(links: list) -> dict[int, dict]:
     return link_map
 
 
+# Node types that are pure pass-through (one input, fan-out outputs).
+# These are eliminated during flattening by rewiring links to bypass them.
+_PASSTHROUGH_NODE_TYPES = frozenset({"Reroute"})
+
+
+def _resolve_passthrough_nodes(
+    nodes: list[dict],
+    link_map: dict[int, dict],
+) -> set[str]:
+    """Rewire links in *link_map* to bypass Reroute (pass-through) nodes.
+
+    For each pass-through node, finds its single incoming link and updates
+    all outgoing links so their source points to the real upstream node.
+    Handles chains of pass-through nodes by resolving recursively.
+
+    Returns the set of node ID strings that should be skipped when building
+    the flat prompt.
+    """
+    # Build node-id -> node dict for quick lookup
+    node_by_id: dict[str, dict] = {}
+    passthrough_ids: set[str] = set()
+    for node in nodes:
+        nid = str(node.get("id", ""))
+        node_by_id[nid] = node
+        if node.get("type", "") in _PASSTHROUGH_NODE_TYPES:
+            passthrough_ids.add(nid)
+
+    if not passthrough_ids:
+        return set()
+
+    # For each passthrough node, find its incoming source (node_id, slot).
+    # Then update all links that originate from the passthrough to use
+    # the real source instead.
+    def _find_real_source(
+        nid: str, visited: set[str] | None = None
+    ) -> tuple[str, int] | None:
+        """Follow passthrough chain to the real upstream source."""
+        if visited is None:
+            visited = set()
+        if nid in visited:
+            return None  # cycle guard
+        visited.add(nid)
+
+        # Find the link targeting this passthrough node
+        for link in link_map.values():
+            if link["target_node"] == nid:
+                src = link["source_node"]
+                if src in passthrough_ids:
+                    return _find_real_source(src, visited)
+                return (src, link["source_slot"])
+        return None
+
+    for pt_id in passthrough_ids:
+        source = _find_real_source(pt_id)
+        if source is None:
+            continue
+        real_source_node, real_source_slot = source
+
+        # Rewire all links that originate from this passthrough
+        for link in link_map.values():
+            if link["source_node"] == pt_id:
+                link["source_node"] = real_source_node
+                link["source_slot"] = real_source_slot
+
+    return passthrough_ids
+
+
 def _resolve_output_node(
     flat: dict[str, dict],
     link_map: dict[int, dict],
@@ -144,21 +213,23 @@ def _resolve_output_node(
 ) -> str:
     """Determine which node produces the final output.
 
-    May add a PreviewImage node to ``flat`` if the source output node is not
-    already a ComfyUI OUTPUT_NODE.
+    May add a ScopeTensorOutput or ScopeTensorAudioOutput wrapper node to
+    ``flat`` if the source output node is not already a ComfyUI OUTPUT_NODE.
     """
     source_output_node_id: str | None = None
     source_output_slot: int = 0
+    output_link_type: str | None = None
     for link_info in link_map.values():
         if int(link_info["target_node"]) == OUTPUT_NODE_ID:
             source_output_node_id = _prefix_id(link_info["source_node"])
             source_output_slot = link_info["source_slot"]
+            output_link_type = link_info.get("type")
             break
 
     if source_output_node_id is None:
         raise ValueError(
             f"Workflow {parsed.workflow_name!r} has no OutputNode (-20) "
-            f"connection. Please expose an IMAGE output in the workflow."
+            f"connection. Please expose an IMAGE or AUDIO output in the workflow."
         )
 
     source_class_type = flat[source_output_node_id]["class_type"]
@@ -176,13 +247,27 @@ def _resolve_output_node(
     if is_output:
         return source_output_node_id
 
+    # Choose the appropriate output wrapper based on link type
+    if output_link_type is not None:
+        is_audio = output_link_type == AUDIO_TYPE
+    else:
+        is_audio = parsed.output_type == "audio"
+
     output_id = _prefix_id("_scope_output")
-    flat[output_id] = {
-        "class_type": "ScopeTensorOutput",
-        "inputs": {
-            "images": [source_output_node_id, source_output_slot],
-        },
-    }
+    if is_audio:
+        flat[output_id] = {
+            "class_type": "ScopeTensorAudioOutput",
+            "inputs": {
+                "audio": [source_output_node_id, source_output_slot],
+            },
+        }
+    else:
+        flat[output_id] = {
+            "class_type": "ScopeTensorOutput",
+            "inputs": {
+                "images": [source_output_node_id, source_output_slot],
+            },
+        }
     return output_id
 
 
@@ -201,6 +286,12 @@ class PromptTemplate:
     # InputNode IMAGE connections: (slot_idx, synthetic_tensor_node_prefixed_id).
     # The synthetic ScopeTensorImage nodes exist in base_prompt with placeholder IDs.
     image_ref_nodes: list[tuple[int, str]] = field(default_factory=list)
+
+    # InputNode AUDIO connections: (slot_idx, synthetic_tensor_node_prefixed_id).
+    audio_ref_nodes: list[tuple[int, str]] = field(default_factory=list)
+
+    # InputNode FLOAT connections: (slot_idx, synthetic_tensor_node_prefixed_id).
+    float_ref_nodes: list[tuple[int, str]] = field(default_factory=list)
 
     # InputNode non-IMAGE connections: (slot_idx, target_prefixed_id, input_name).
     # These inputs are not set in the template; render_prompt injects values
@@ -225,10 +316,15 @@ def build_prompt_template(parsed: ParsedWorkflow) -> PromptTemplate:
     subgraph = parsed.subgraph
     link_map = _build_link_map(subgraph.links)
 
+    # Eliminate pass-through nodes (e.g. Reroute) by rewiring links
+    skip_ids = _resolve_passthrough_nodes(subgraph.nodes, link_map)
+
     flat: dict[str, dict] = {}
 
     # Metadata for runtime patching
     image_ref_nodes: list[tuple[int, str]] = []
+    audio_ref_nodes: list[tuple[int, str]] = []
+    float_ref_nodes: list[tuple[int, str]] = []
     value_ref_connections: list[tuple[int, str, str]] = []
 
     # Build subgraph input name/type mappings
@@ -238,12 +334,15 @@ def build_prompt_template(parsed: ParsedWorkflow) -> PromptTemplate:
         input_name_to_slot[inp.get("name", "")] = slot_idx
         input_slot_types[slot_idx] = inp.get("type", "")
 
-    # Process inner nodes (skip virtual InputNode and OutputNode)
+    # Process inner nodes (skip virtual InputNode, OutputNode, and passthrough)
     for node in subgraph.nodes:
         node_id = str(node.get("id", ""))
         int_id = node.get("id")
 
         if int_id == INPUT_NODE_ID or int_id == OUTPUT_NODE_ID:
+            continue
+
+        if node_id in skip_ids:
             continue
 
         class_type = node.get("type", "")
@@ -263,7 +362,8 @@ def build_prompt_template(parsed: ParsedWorkflow) -> PromptTemplate:
                 source_slot = link["source_slot"]
 
                 if int(source_node) == INPUT_NODE_ID:
-                    if input_slot_types.get(source_slot) == IMAGE_TYPE:
+                    slot_type = input_slot_types.get(source_slot)
+                    if slot_type == IMAGE_TYPE:
                         # Create synthetic ScopeTensorImage node (placeholder ID)
                         tensor_node_id = _prefix_id(f"tensor_img_{source_slot}")
                         flat[tensor_node_id] = {
@@ -272,6 +372,24 @@ def build_prompt_template(parsed: ParsedWorkflow) -> PromptTemplate:
                         }
                         node_inputs[input_name] = [tensor_node_id, 0]
                         image_ref_nodes.append((source_slot, tensor_node_id))
+                    elif slot_type == AUDIO_TYPE:
+                        # Create synthetic ScopeTensorAudioInput node
+                        tensor_node_id = _prefix_id(f"tensor_audio_{source_slot}")
+                        flat[tensor_node_id] = {
+                            "class_type": "ScopeTensorAudioInput",
+                            "inputs": {"tensor_id": ""},
+                        }
+                        node_inputs[input_name] = [tensor_node_id, 0]
+                        audio_ref_nodes.append((source_slot, tensor_node_id))
+                    elif slot_type == FLOAT_TYPE:
+                        # Create synthetic ScopeFloatInput node
+                        tensor_node_id = _prefix_id(f"tensor_float_{source_slot}")
+                        flat[tensor_node_id] = {
+                            "class_type": "ScopeFloatInput",
+                            "inputs": {"tensor_id": ""},
+                        }
+                        node_inputs[input_name] = [tensor_node_id, 0]
+                        float_ref_nodes.append((source_slot, tensor_node_id))
                     else:
                         # Defer to render_prompt; don't set here so widget
                         # defaults from the node definition can fill in.
@@ -330,6 +448,8 @@ def build_prompt_template(parsed: ParsedWorkflow) -> PromptTemplate:
         base_prompt=flat,
         output_node_id=output_node_id,
         image_ref_nodes=image_ref_nodes,
+        audio_ref_nodes=audio_ref_nodes,
+        float_ref_nodes=float_ref_nodes,
         value_ref_connections=value_ref_connections,
         input_name_to_slot=input_name_to_slot,
         runtime_image_node_ids=runtime_image_node_ids,
@@ -341,19 +461,23 @@ def render_prompt(
     parsed: ParsedWorkflow,
     widget_values: dict[str, Any],
     input_images: dict[str, torch.Tensor] | None = None,
+    input_audio: dict | None = None,
+    input_floats: list[float] | None = None,
 ) -> tuple[dict[str, dict], str, list[str]]:
     """Apply runtime values to a pre-built prompt template.
 
     Deep-copies the template's base prompt and patches in:
     - Promoted widget overrides
     - InputNode connection values
-    - Runtime image inputs via the in-memory tensor registry
+    - Runtime image, audio, and float inputs via the in-memory tensor registry
 
     Args:
         template: Pre-built prompt template from build_prompt_template().
         parsed: The parsed workflow (for promoted widget metadata).
         widget_values: Runtime values for promoted widgets, keyed by name.
         input_images: Optional mapping of input name -> image tensor (H, W, C).
+        input_audio: Optional audio dict {"waveform": Tensor, "sample_rate": int}.
+        input_floats: Optional float values list for curve injection.
 
     Returns:
         Tuple of (flat_prompt_dict, output_node_id, tensor_ids). The
@@ -376,6 +500,22 @@ def render_prompt(
         for _slot_idx, tensor_node_id in template.image_ref_nodes:
             tid = uuid.uuid4().hex
             store_tensor(tid, img_tensor)
+            tensor_ids.append(tid)
+            flat[tensor_node_id]["inputs"]["tensor_id"] = tid
+
+    # Patch InputNode AUDIO connections (synthetic ScopeTensorAudioInput nodes)
+    if input_audio and template.audio_ref_nodes:
+        for _slot_idx, tensor_node_id in template.audio_ref_nodes:
+            tid = uuid.uuid4().hex
+            store_tensor(tid, input_audio)
+            tensor_ids.append(tid)
+            flat[tensor_node_id]["inputs"]["tensor_id"] = tid
+
+    # Patch InputNode FLOAT connections (synthetic ScopeFloatInput nodes)
+    if input_floats is not None and template.float_ref_nodes:
+        for _slot_idx, tensor_node_id in template.float_ref_nodes:
+            tid = uuid.uuid4().hex
+            store_tensor(tid, input_floats)
             tensor_ids.append(tid)
             flat[tensor_node_id]["inputs"]["tensor_id"] = tid
 
@@ -405,6 +545,8 @@ def flatten_subgraph(
     parsed: ParsedWorkflow,
     widget_values: dict[str, Any],
     input_images: dict[str, torch.Tensor] | None = None,
+    input_audio: dict | None = None,
+    input_floats: list[float] | None = None,
 ) -> tuple[dict[str, dict], str, list[str]]:
     """Flatten a subgraph into a ComfyUI flat prompt dict.
 
@@ -416,9 +558,13 @@ def flatten_subgraph(
         parsed: The parsed workflow.
         widget_values: Runtime values for promoted widgets, keyed by widget name.
         input_images: Optional mapping of input name -> image tensor (H, W, C).
+        input_audio: Optional audio dict for AUDIO type inputs.
+        input_floats: Optional float values list for FLOAT type inputs.
 
     Returns:
         Tuple of (flat_prompt_dict, output_node_id, tensor_ids).
     """
     template = build_prompt_template(parsed)
-    return render_prompt(template, parsed, widget_values, input_images)
+    return render_prompt(
+        template, parsed, widget_values, input_images, input_audio, input_floats
+    )
