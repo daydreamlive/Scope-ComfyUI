@@ -134,6 +134,10 @@ class ScopeTensorAudioInput:
         return tensor_id
 
     def execute(self, tensor_id: str) -> tuple[dict]:
+        if not tensor_id:
+            # No audio input provided; return silent mono audio
+            waveform = torch.zeros(1, 1, 1, dtype=torch.float32)
+            return ({"waveform": waveform, "sample_rate": 44100},)
         audio = pop_tensor(tensor_id)
         return (audio,)
 
@@ -159,6 +163,8 @@ class ScopeFloatInput:
         return tensor_id
 
     def execute(self, tensor_id: str) -> tuple[list[float]]:
+        if not tensor_id:
+            return ([1.0],)
         value = pop_tensor(tensor_id)
         return (value,)
 

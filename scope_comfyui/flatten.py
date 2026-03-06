@@ -1,8 +1,9 @@
 """Flatten a ComfyUI subgraph into the prompt dict format for execution.
 
-Converts a subgraph definition plus runtime widget values into the flat
-{node_id: {class_type, inputs}} dictionary that ComfyUI's PromptExecutor
-accepts.
+Uses Playwright + the ComfyUI frontend's ``graphToPrompt()`` to produce
+the authoritative flat {node_id: {class_type, inputs}} dictionary, then
+post-processes to inject Scope's bridge nodes (ScopeTensorImage,
+ScopeTensorOutput, etc.) for runtime tensor passing.
 
 The subgraph's inner nodes are prefixed to avoid ID collisions, virtual
 InputNode (-10) and OutputNode (-20) are resolved into direct connections,
@@ -15,6 +16,7 @@ render_prompt().
 """
 
 import copy
+import hashlib
 import logging
 import uuid
 from dataclasses import dataclass, field
@@ -139,72 +141,6 @@ def _build_link_map(links: list) -> dict[int, dict]:
     return link_map
 
 
-# Node types that are pure pass-through (one input, fan-out outputs).
-# These are eliminated during flattening by rewiring links to bypass them.
-_PASSTHROUGH_NODE_TYPES = frozenset({"Reroute"})
-
-
-def _resolve_passthrough_nodes(
-    nodes: list[dict],
-    link_map: dict[int, dict],
-) -> set[str]:
-    """Rewire links in *link_map* to bypass Reroute (pass-through) nodes.
-
-    For each pass-through node, finds its single incoming link and updates
-    all outgoing links so their source points to the real upstream node.
-    Handles chains of pass-through nodes by resolving recursively.
-
-    Returns the set of node ID strings that should be skipped when building
-    the flat prompt.
-    """
-    # Build node-id -> node dict for quick lookup
-    node_by_id: dict[str, dict] = {}
-    passthrough_ids: set[str] = set()
-    for node in nodes:
-        nid = str(node.get("id", ""))
-        node_by_id[nid] = node
-        if node.get("type", "") in _PASSTHROUGH_NODE_TYPES:
-            passthrough_ids.add(nid)
-
-    if not passthrough_ids:
-        return set()
-
-    # For each passthrough node, find its incoming source (node_id, slot).
-    # Then update all links that originate from the passthrough to use
-    # the real source instead.
-    def _find_real_source(
-        nid: str, visited: set[str] | None = None
-    ) -> tuple[str, int] | None:
-        """Follow passthrough chain to the real upstream source."""
-        if visited is None:
-            visited = set()
-        if nid in visited:
-            return None  # cycle guard
-        visited.add(nid)
-
-        # Find the link targeting this passthrough node
-        for link in link_map.values():
-            if link["target_node"] == nid:
-                src = link["source_node"]
-                if src in passthrough_ids:
-                    return _find_real_source(src, visited)
-                return (src, link["source_slot"])
-        return None
-
-    for pt_id in passthrough_ids:
-        source = _find_real_source(pt_id)
-        if source is None:
-            continue
-        real_source_node, real_source_slot = source
-
-        # Rewire all links that originate from this passthrough
-        for link in link_map.values():
-            if link["source_node"] == pt_id:
-                link["source_node"] = real_source_node
-                link["source_slot"] = real_source_slot
-
-    return passthrough_ids
-
 
 def _resolve_output_node(
     flat: dict[str, dict],
@@ -309,131 +245,148 @@ class PromptTemplate:
 def build_prompt_template(parsed: ParsedWorkflow) -> PromptTemplate:
     """Build the static prompt structure for a parsed workflow.
 
-    Resolves all graph wiring, node class input mappings, widget defaults,
-    and output node selection once. The returned template is reused across
-    calls via render_prompt().
+    Uses the Playwright server to call the ComfyUI frontend's
+    ``graphToPrompt()`` for authoritative graph traversal, widget
+    resolution, and Reroute elimination. Then post-processes to inject
+    Scope's bridge nodes for runtime tensor passing.
+
+    The returned template is reused across calls via render_prompt().
     """
+    from .playwright_server import get_server
+
+    # 1. Get the authoritative flat prompt from the ComfyUI frontend
+    server = get_server()
+    result = server.convert_workflow(parsed.raw_workflow)
+    api_prompt = result["output"]
+
+    # 2. Map Playwright node IDs back to subgraph inner node IDs.
+    #    The ComfyUI frontend prefixes inner node IDs with the outer
+    #    node ID when expanding subgraphs (e.g. "60:10" for inner
+    #    node 10 inside outer node 60). We strip this prefix so the
+    #    IDs match the subgraph definition and render_prompt().
+    outer_node_id: str | None = None
+    for node in parsed.raw_workflow.get("nodes", []):
+        if node.get("type") == parsed.subgraph.id:
+            outer_node_id = str(node.get("id"))
+            break
+
+    pw_prefix = f"{outer_node_id}:" if outer_node_id else ""
+
+    def _pw_to_inner(pw_id: str) -> str:
+        """Strip the outer-node prefix from a Playwright node ID."""
+        if pw_prefix and pw_id.startswith(pw_prefix):
+            return pw_id[len(pw_prefix):]
+        return pw_id
+
+    # Build flat prompt using _prefix_id(inner_id) as keys, preserving
+    # the sg0_ prefix scheme that render_prompt() expects.
+    flat: dict[str, dict] = {}
+    for pw_id, node_data in api_prompt.items():
+        inner_id = _pw_to_inner(pw_id)
+        prefixed = _prefix_id(inner_id)
+        inputs: dict[str, Any] = {}
+        for name, value in node_data.get("inputs", {}).items():
+            if isinstance(value, list) and len(value) == 2:
+                ref_inner = _pw_to_inner(str(value[0]))
+                inputs[name] = [_prefix_id(ref_inner), value[1]]
+            else:
+                inputs[name] = value
+        flat[prefixed] = {
+            "class_type": node_data["class_type"],
+            "inputs": inputs,
+        }
+
+    # 3. Build subgraph input/output metadata
     subgraph = parsed.subgraph
     link_map = _build_link_map(subgraph.links)
 
-    # Eliminate pass-through nodes (e.g. Reroute) by rewiring links
-    skip_ids = _resolve_passthrough_nodes(subgraph.nodes, link_map)
-
-    flat: dict[str, dict] = {}
-
-    # Metadata for runtime patching
-    image_ref_nodes: list[tuple[int, str]] = []
-    audio_ref_nodes: list[tuple[int, str]] = []
-    float_ref_nodes: list[tuple[int, str]] = []
-    value_ref_connections: list[tuple[int, str, str]] = []
-
-    # Build subgraph input name/type mappings
     input_name_to_slot: dict[str, int] = {}
     input_slot_types: dict[int, str] = {}
     for slot_idx, inp in enumerate(subgraph.inputs):
         input_name_to_slot[inp.get("name", "")] = slot_idx
         input_slot_types[slot_idx] = inp.get("type", "")
 
-    # Process inner nodes (skip virtual InputNode, OutputNode, and passthrough)
+    # 4. Inject bridge nodes for InputNode (-10) connections
+    image_ref_nodes: list[tuple[int, str]] = []
+    audio_ref_nodes: list[tuple[int, str]] = []
+    float_ref_nodes: list[tuple[int, str]] = []
+    value_ref_connections: list[tuple[int, str, str]] = []
+
+    # Build inner node lookup for resolving slot index -> input name
+    inner_nodes_by_id: dict[str, dict] = {}
     for node in subgraph.nodes:
-        node_id = str(node.get("id", ""))
-        int_id = node.get("id")
+        inner_nodes_by_id[str(node.get("id", ""))] = node
 
-        if int_id == INPUT_NODE_ID or int_id == OUTPUT_NODE_ID:
+    for link_info in link_map.values():
+        if int(link_info["source_node"]) != INPUT_NODE_ID:
             continue
 
-        if node_id in skip_ids:
+        source_slot = link_info["source_slot"]
+        target_node_id = link_info["target_node"]
+        target_slot = link_info["target_slot"]
+
+        # Resolve the input name from the inner node's inputs array
+        inner_node = inner_nodes_by_id.get(target_node_id)
+        if inner_node is None:
             continue
+        node_inputs_list = inner_node.get("inputs", [])
+        if target_slot >= len(node_inputs_list):
+            continue
+        input_name = node_inputs_list[target_slot].get(
+            "name", f"input_{target_slot}"
+        )
 
-        class_type = node.get("type", "")
-        prefixed_id = _prefix_id(node_id)
+        prefixed_target = _prefix_id(target_node_id)
+        slot_type = input_slot_types.get(source_slot)
 
-        node_inputs: dict[str, Any] = {}
+        if slot_type == IMAGE_TYPE:
+            tensor_node_id = _prefix_id(f"tensor_img_{source_slot}")
+            flat[tensor_node_id] = {
+                "class_type": "ScopeTensorImage",
+                "inputs": {"tensor_id": ""},
+            }
+            if prefixed_target in flat:
+                flat[prefixed_target]["inputs"][input_name] = [
+                    tensor_node_id, 0,
+                ]
+            image_ref_nodes.append((source_slot, tensor_node_id))
+        elif slot_type == AUDIO_TYPE:
+            tensor_node_id = _prefix_id(f"tensor_audio_{source_slot}")
+            flat[tensor_node_id] = {
+                "class_type": "ScopeTensorAudioInput",
+                "inputs": {"tensor_id": ""},
+            }
+            if prefixed_target in flat:
+                flat[prefixed_target]["inputs"][input_name] = [
+                    tensor_node_id, 0,
+                ]
+            audio_ref_nodes.append((source_slot, tensor_node_id))
+        elif slot_type == FLOAT_TYPE:
+            tensor_node_id = _prefix_id(f"tensor_float_{source_slot}")
+            flat[tensor_node_id] = {
+                "class_type": "ScopeFloatInput",
+                "inputs": {"tensor_id": ""},
+            }
+            if prefixed_target in flat:
+                flat[prefixed_target]["inputs"][input_name] = [
+                    tensor_node_id, 0,
+                ]
+            float_ref_nodes.append((source_slot, tensor_node_id))
+        else:
+            value_ref_connections.append(
+                (source_slot, prefixed_target, input_name)
+            )
 
-        # Process input connections from links
-        node_input_links = node.get("inputs", [])
-        for slot_idx, input_def in enumerate(node_input_links):
-            link_id = input_def.get("link")
-            input_name = input_def.get("name", f"input_{slot_idx}")
-
-            if link_id is not None and link_id in link_map:
-                link = link_map[link_id]
-                source_node = link["source_node"]
-                source_slot = link["source_slot"]
-
-                if int(source_node) == INPUT_NODE_ID:
-                    slot_type = input_slot_types.get(source_slot)
-                    if slot_type == IMAGE_TYPE:
-                        # Create synthetic ScopeTensorImage node (placeholder ID)
-                        tensor_node_id = _prefix_id(f"tensor_img_{source_slot}")
-                        flat[tensor_node_id] = {
-                            "class_type": "ScopeTensorImage",
-                            "inputs": {"tensor_id": ""},
-                        }
-                        node_inputs[input_name] = [tensor_node_id, 0]
-                        image_ref_nodes.append((source_slot, tensor_node_id))
-                    elif slot_type == AUDIO_TYPE:
-                        # Create synthetic ScopeTensorAudioInput node
-                        tensor_node_id = _prefix_id(f"tensor_audio_{source_slot}")
-                        flat[tensor_node_id] = {
-                            "class_type": "ScopeTensorAudioInput",
-                            "inputs": {"tensor_id": ""},
-                        }
-                        node_inputs[input_name] = [tensor_node_id, 0]
-                        audio_ref_nodes.append((source_slot, tensor_node_id))
-                    elif slot_type == FLOAT_TYPE:
-                        # Create synthetic ScopeFloatInput node
-                        tensor_node_id = _prefix_id(f"tensor_float_{source_slot}")
-                        flat[tensor_node_id] = {
-                            "class_type": "ScopeFloatInput",
-                            "inputs": {"tensor_id": ""},
-                        }
-                        node_inputs[input_name] = [tensor_node_id, 0]
-                        float_ref_nodes.append((source_slot, tensor_node_id))
-                    else:
-                        # Defer to render_prompt; don't set here so widget
-                        # defaults from the node definition can fill in.
-                        value_ref_connections.append(
-                            (source_slot, prefixed_id, input_name)
-                        )
-                else:
-                    node_inputs[input_name] = [
-                        _prefix_id(source_node),
-                        source_slot,
-                    ]
-
-        # Map widget values from the workflow JSON to their input names.
-        # widgets_values stores values for all widget-type inputs in
-        # INPUT_TYPES order, including "converted widgets" (widgets that
-        # were rewired as link connections in the ComfyUI editor).  We
-        # map by widget type rather than using an offset from connected
-        # inputs, since the offset approach breaks for converted widgets.
-        widgets_values = node.get("widgets_values", [])
-        if widgets_values:
-            widget_names = _get_widget_names_for_node(class_type)
-            if widget_names is not None:
-                for w_idx, w_val in enumerate(widgets_values):
-                    if w_idx >= len(widget_names):
-                        break
-                    name = widget_names[w_idx]
-                    if name is not None and name not in node_inputs:
-                        node_inputs[name] = w_val
-
-        flat[prefixed_id] = {
-            "class_type": class_type,
-            "inputs": node_inputs,
-        }
-
-    # Inject default promoted widget values into the template
+    # 5. Inject default promoted widget values
     for widget in parsed.non_image_widgets:
         target_id = _prefix_id(widget.inner_node_id)
         if target_id in flat:
             flat[target_id]["inputs"][widget.widget_name] = widget.default_value
 
-    # Resolve output node (may add a PreviewImage node to flat)
+    # 6. Resolve output node (may add ScopeTensorOutput wrapper)
     output_node_id = _resolve_output_node(flat, link_map, parsed)
 
-    # Transform LoadImage nodes used as runtime image inputs to ScopeTensorImage
+    # 7. Replace LoadImage nodes with ScopeTensorImage for runtime inputs
     runtime_image_node_ids: list[str] = []
     for img_node in parsed.image_input_nodes:
         prefixed_id = _prefix_id(img_node.node_id)
@@ -454,6 +407,31 @@ def build_prompt_template(parsed: ParsedWorkflow) -> PromptTemplate:
         input_name_to_slot=input_name_to_slot,
         runtime_image_node_ids=runtime_image_node_ids,
     )
+
+
+def _audio_content_id(audio: dict, node_id: str) -> str:
+    """Stable tensor ID derived from audio content so ComfyUI's cache works."""
+    waveform = audio["waveform"]
+    sr = audio["sample_rate"]
+    flat = waveform.reshape(-1)
+    n = flat.numel()
+    if n > 4:
+        samples = (
+            flat[0].item(), flat[n // 4].item(), flat[n // 2].item(),
+            flat[3 * n // 4].item(), flat[-1].item(),
+        )
+    elif n > 0:
+        samples = tuple(flat[i].item() for i in range(n))
+    else:
+        samples = ()
+    key = f"{node_id}:{tuple(waveform.shape)}:{sr}:{samples}"
+    return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
+def _float_content_id(floats: list[float], node_id: str) -> str:
+    """Stable tensor ID derived from float values so ComfyUI's cache works."""
+    key = f"{node_id}:{floats}"
+    return hashlib.sha256(key.encode()).hexdigest()[:16]
 
 
 def render_prompt(
@@ -504,9 +482,11 @@ def render_prompt(
             flat[tensor_node_id]["inputs"]["tensor_id"] = tid
 
     # Patch InputNode AUDIO connections (synthetic ScopeTensorAudioInput nodes)
+    # Use content-based IDs so ComfyUI's node cache is preserved when the
+    # same audio is passed across calls (avoids full re-execution).
     if input_audio and template.audio_ref_nodes:
         for _slot_idx, tensor_node_id in template.audio_ref_nodes:
-            tid = uuid.uuid4().hex
+            tid = _audio_content_id(input_audio, tensor_node_id)
             store_tensor(tid, input_audio)
             tensor_ids.append(tid)
             flat[tensor_node_id]["inputs"]["tensor_id"] = tid
@@ -514,7 +494,7 @@ def render_prompt(
     # Patch InputNode FLOAT connections (synthetic ScopeFloatInput nodes)
     if input_floats is not None and template.float_ref_nodes:
         for _slot_idx, tensor_node_id in template.float_ref_nodes:
-            tid = uuid.uuid4().hex
+            tid = _float_content_id(input_floats, tensor_node_id)
             store_tensor(tid, input_floats)
             tensor_ids.append(tid)
             flat[tensor_node_id]["inputs"]["tensor_id"] = tid

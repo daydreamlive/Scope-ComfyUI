@@ -148,15 +148,43 @@ def _resolve_widget_type_from_inputs(
     """Try to resolve widget type info from subgraph input definitions.
 
     Subgraph inputs that are routed through InputNode have type info in the
-    inputs array.
+    inputs array.  Matches against both the ``widget_name`` and ``name``
+    fields since ComfyUI workflow JSON uses ``name`` for the input identifier.
     """
     for inp in subgraph_inputs:
-        # Inputs may reference the inner node they connect to
-        if inp.get("widget_name") == widget_name:
+        # Match by widget_name (if present) or by name
+        if inp.get("widget_name") == widget_name or inp.get("name") == widget_name:
+            inp_type = inp.get("type", "STRING")
+            # Only return primitive/widget types; skip connection-only types
+            # like IMAGE, AUDIO, FLOAT (as connection), MODEL, etc.
+            # For subgraph-level widgets (inner_node_id "-1"), the subgraph
+            # input type IS the widget type.
             return {
-                "type": inp.get("type", "STRING"),
+                "type": inp_type,
                 "combo_options": inp.get("options", {}).get("values"),
             }
+    return None
+
+
+def _resolve_widget_type_from_node_workflow_inputs(
+    inner_nodes: list[dict], inner_node_id: str, widget_name: str
+) -> dict[str, Any] | None:
+    """Try to resolve widget type from the inner node's inputs array in the workflow JSON.
+
+    Connected widget inputs in the workflow JSON include type information
+    (e.g. ``"type": "INT"``) even when ComfyUI node class definitions are
+    not available.  This serves as a fallback between subgraph input matching
+    and ComfyUI node def resolution.
+    """
+    target_node = _find_inner_node(inner_nodes, inner_node_id)
+    if target_node is None:
+        return None
+
+    for inp in target_node.get("inputs", []):
+        if inp.get("name") == widget_name:
+            node_type = inp.get("type")
+            if node_type and node_type in ("INT", "FLOAT", "STRING", "BOOLEAN"):
+                return {"type": node_type}
     return None
 
 
@@ -291,12 +319,20 @@ def _extract_promoted_widgets(
                 subgraph.nodes, inner_node_id, widget_name
             )
 
-        # Try to resolve widget type
+        # Try to resolve widget type through a chain of strategies:
+        # 1. Subgraph input definitions (for subgraph-level widgets)
+        # 2. ComfyUI node class definitions (most authoritative)
+        # 3. Inner node's inputs array in the workflow JSON (fallback)
+        # 4. Infer from default value (last resort)
         type_info = _resolve_widget_type_from_inputs(
             subgraph.inputs, inner_node_id, widget_name
         )
         if type_info is None:
             type_info = _resolve_widget_type_from_node_defs(
+                subgraph.nodes, inner_node_id, widget_name
+            )
+        if type_info is None:
+            type_info = _resolve_widget_type_from_node_workflow_inputs(
                 subgraph.nodes, inner_node_id, widget_name
             )
         if type_info is None:
@@ -331,7 +367,15 @@ def _extract_promoted_widgets(
 
 
 def _infer_type_from_value(value: Any) -> dict[str, Any]:
-    """Infer ComfyUI type from a Python value as a fallback."""
+    """Infer ComfyUI type from a Python value as a fallback.
+
+    Note: JSON does not distinguish between int and float for whole numbers
+    (``1`` vs ``1.0``), so Python's ``json.loads`` yields ``int`` for both.
+    When the value is an ``int``, this function returns ``"INT"`` which may
+    be incorrect for FLOAT widgets whose saved value happened to be a whole
+    number.  Callers should prefer authoritative type sources (node defs,
+    subgraph inputs) over this heuristic.
+    """
     if isinstance(value, bool):
         return {"type": "BOOLEAN"}
     if isinstance(value, int):
@@ -342,6 +386,10 @@ def _infer_type_from_value(value: Any) -> dict[str, Any]:
         return {"type": "STRING"}
     if isinstance(value, list):
         return {"type": "COMBO", "combo_options": value}
+    if value is None:
+        logger.debug(
+            "Cannot infer widget type from None value; defaulting to STRING"
+        )
     return {"type": "STRING"}
 
 

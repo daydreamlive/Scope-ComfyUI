@@ -35,26 +35,66 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Directory where audio pipelines write WAV output for external consumers.
-AUDIO_OUTPUT_DIR = Path.home() / ".daydream-scope" / "audio-output"
+
+class _LoggingProgressHandler:
+    """Progress handler that logs ComfyUI node execution and step progress."""
+
+    def __init__(self):
+        self.client_id = "scope-comfyui"
+        self.last_node_id = None
+        self.last_prompt_id = None
+        self._prompt: dict[str, dict] = {}
+
+    @property
+    def receive_all_progress_notifications(self) -> bool:
+        return True
+
+    @receive_all_progress_notifications.setter
+    def receive_all_progress_notifications(self, value: bool):
+        pass
+
+    @property
+    def sockets_metadata(self):
+        return {"__unimplemented": True}
+
+    def set_prompt(self, prompt: dict[str, dict]) -> None:
+        self._prompt = prompt
+
+    def _node_label(self, node_id: str | None) -> str:
+        if node_id is None:
+            return "?"
+        class_type = self._prompt.get(node_id, {}).get("class_type", node_id)
+        return f"{class_type} ({node_id})"
+
+    def send_sync(self, event, data, sid=None):
+        if event == "executing" and isinstance(data, dict):
+            node = data.get("node")
+            if node is None:
+                logger.info("ComfyUI execution complete")
+            else:
+                logger.info("Executing node: %s", self._node_label(node))
+        elif event == "progress" and isinstance(data, dict):
+            logger.info(
+                "Progress: %.0f/%.0f [%s]",
+                data.get("value", 0),
+                data.get("max", 0),
+                self._node_label(data.get("node")),
+            )
+
+    def send_progress_text(self, text, node_id, sid=None):
+        pass
+
+    def queue_updated(self, queue_remaining=None):
+        pass
 
 
-def _write_audio_wav(waveform: torch.Tensor, sample_rate: int, output_dir: Path) -> Path:
-    """Write audio waveform to WAV file with atomic rename.
+def _buffer_audio_wav(waveform: torch.Tensor, sample_rate: int) -> None:
+    """Encode audio waveform to WAV and store in the in-memory buffer."""
+    import io
 
-    Args:
-        waveform: Audio tensor of shape (B, C, S) or (C, S).
-        sample_rate: Sample rate in Hz.
-        output_dir: Directory to write the WAV file.
-
-    Returns:
-        Path to the written WAV file.
-    """
     import scipy.io.wavfile
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    dest = output_dir / "latest.wav"
-    tmp = dest.with_suffix(".tmp")
+    from scope.core.audio_buffer import store_audio
 
     # Normalize to (S, C) numpy array
     audio = waveform.detach().cpu().float()
@@ -65,10 +105,11 @@ def _write_audio_wav(waveform: torch.Tensor, sample_rate: int, output_dir: Path)
     # Clamp to [-1, 1]
     audio = audio.clamp(-1.0, 1.0).numpy()
 
-    scipy.io.wavfile.write(str(tmp), sample_rate, audio)
-    tmp.replace(dest)
-    logger.info("Wrote audio output to %s (%d Hz)", dest, sample_rate)
-    return dest
+    buf = io.BytesIO()
+    scipy.io.wavfile.write(buf, sample_rate, audio)
+    wav_bytes = buf.getvalue()
+    store_audio(wav_bytes)
+    logger.info("Buffered audio output (%d Hz, %d bytes)", sample_rate, len(wav_bytes))
 
 
 def _prepare_audio_input(audio_input_path: str | None) -> dict | None:
@@ -157,6 +198,7 @@ def create_pipeline_class(
 
             # Store initial config values (non-load params may be updated per call)
             self._init_kwargs = kwargs
+            self._progress_handler = _LoggingProgressHandler()
 
             # Execution cache state
             self._cached_frames: torch.Tensor | None = None
@@ -241,6 +283,14 @@ def create_pipeline_class(
 
         def _warmup(self) -> None:
             """Run a single warmup execution to pre-load models into VRAM."""
+            if self._is_audio:
+                logger.info(
+                    "Skipping warmup for audio pipeline %s "
+                    "(requires audio input; models will load on first call)",
+                    self._parsed.pipeline_id,
+                )
+                return
+
             logger.info("Running warmup for %s", self._parsed.pipeline_id)
             start = time.monotonic()
             try:
@@ -293,7 +343,10 @@ def create_pipeline_class(
             async def _init_client():
                 from comfy.client.embedded_comfy_client import EmbeddedComfyClient
 
-                self._client_cm = EmbeddedComfyClient(configuration=None)
+                self._client_cm = EmbeddedComfyClient(
+                    configuration=None,
+                    progress_handler=self._progress_handler,
+                )
                 self._client = await self._client_cm.__aenter__()
 
                 if _comfyui_config is not None:
@@ -432,6 +485,7 @@ def create_pipeline_class(
             )
 
             custom_nodes = self._custom_nodes
+            self._progress_handler.set_prompt(prompt)
 
             async def _prefetch_run():
                 from comfy.execution_context import context_add_custom_nodes
@@ -499,15 +553,19 @@ def create_pipeline_class(
             generation_trigger = kwargs.get("generation_trigger", 0)
             widget_values = self._collect_widget_values(kwargs)
 
-            if (
-                self._cached_audio is not None
-                and not self._has_params_changed(widget_values, generation_trigger)
-            ):
+            trigger_changed = generation_trigger != self._last_generation_trigger
+            if self._cached_audio is not None and not trigger_changed:
                 # Return cached dummy frame
                 return {"video": self._cached_frames}
 
             # Prepare audio and float inputs if provided
-            input_audio = _prepare_audio_input(kwargs.get("audio_input_path"))
+            audio_path = kwargs.get("audio_input_path")
+            logger.info("_call_audio: audio_input_path=%r", audio_path)
+            input_audio = _prepare_audio_input(audio_path)
+            logger.info("_call_audio: input_audio is None: %s", input_audio is None)
+            if input_audio is not None:
+                logger.info("_call_audio: waveform shape=%s, sr=%s", input_audio["waveform"].shape, input_audio["sample_rate"])
+            logger.info("_call_audio: audio_ref_nodes=%s", self._prompt_template.audio_ref_nodes)
             input_floats = _prepare_float_input(kwargs.get("float_values"))
 
             # Execute and get audio output
@@ -515,10 +573,10 @@ def create_pipeline_class(
                 widget_values, None, input_audio, input_floats
             )
 
-            # Write WAV to disk for middleware consumption
+            # Buffer WAV in memory for the HTTP endpoint
             waveform = audio_result["waveform"]
             sample_rate = audio_result["sample_rate"]
-            _write_audio_wav(waveform, sample_rate, AUDIO_OUTPUT_DIR)
+            _buffer_audio_wav(waveform, sample_rate)
 
             # Cache the audio result and a dummy video frame
             self._cached_audio = audio_result
@@ -564,10 +622,8 @@ def create_pipeline_class(
 
             # --- on_demand mode ---
             if execution_mode == "on_demand":
-                if (
-                    self._cached_frames is not None
-                    and not self._has_params_changed(widget_values, generation_trigger)
-                ):
+                trigger_changed = generation_trigger != self._last_generation_trigger
+                if self._cached_frames is not None and not trigger_changed:
                     return self._serve_cached_frame(playback_fps)
 
                 self._execute_fresh(widget_values, input_images, generation_trigger)
@@ -634,6 +690,7 @@ def create_pipeline_class(
             """Execute a ComfyUI prompt and return the outputs dict."""
             from comfy.execution_context import context_add_custom_nodes
 
+            self._progress_handler.set_prompt(prompt)
             custom_nodes = self._custom_nodes
 
             async def _run():
