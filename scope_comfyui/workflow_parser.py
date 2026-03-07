@@ -58,6 +58,15 @@ class PromotedWidget:
 
 
 @dataclass
+class SubgraphInput:
+    """An individual typed input slot on the subgraph boundary."""
+
+    slot_idx: int
+    name: str
+    type: str
+
+
+@dataclass
 class SubgraphInfo:
     """Parsed subgraph definition from the workflow JSON."""
 
@@ -70,8 +79,16 @@ class SubgraphInfo:
     has_image_input: bool = False
     has_image_output: bool = False
     has_audio_output: bool = False
-    has_audio_input: bool = False
-    has_float_input: bool = False
+    audio_inputs: list[SubgraphInput] = field(default_factory=list)
+    float_inputs: list[SubgraphInput] = field(default_factory=list)
+
+    @property
+    def has_audio_input(self) -> bool:
+        return len(self.audio_inputs) > 0
+
+    @property
+    def has_float_input(self) -> bool:
+        return len(self.float_inputs) > 0
 
 
 @dataclass
@@ -124,8 +141,16 @@ def _extract_subgraph_info(subgraph_def: dict) -> SubgraphInfo:
     has_image_input = any(inp.get("type") == IMAGE_TYPE for inp in inputs)
     has_image_output = any(out.get("type") == IMAGE_TYPE for out in outputs)
     has_audio_output = any(out.get("type") == AUDIO_TYPE for out in outputs)
-    has_audio_input = any(inp.get("type") == AUDIO_TYPE for inp in inputs)
-    has_float_input = any(inp.get("type") == FLOAT_TYPE for inp in inputs)
+
+    audio_inputs: list[SubgraphInput] = []
+    float_inputs: list[SubgraphInput] = []
+    for slot_idx, inp in enumerate(inputs):
+        inp_type = inp.get("type", "")
+        inp_name = inp.get("label") or inp.get("name", f"input_{slot_idx}")
+        if inp_type == AUDIO_TYPE:
+            audio_inputs.append(SubgraphInput(slot_idx=slot_idx, name=inp_name, type=inp_type))
+        elif inp_type == FLOAT_TYPE:
+            float_inputs.append(SubgraphInput(slot_idx=slot_idx, name=inp_name, type=inp_type))
 
     return SubgraphInfo(
         id=subgraph_def.get("id", ""),
@@ -137,8 +162,8 @@ def _extract_subgraph_info(subgraph_def: dict) -> SubgraphInfo:
         has_image_input=has_image_input,
         has_image_output=has_image_output,
         has_audio_output=has_audio_output,
-        has_audio_input=has_audio_input,
-        has_float_input=has_float_input,
+        audio_inputs=audio_inputs,
+        float_inputs=float_inputs,
     )
 
 

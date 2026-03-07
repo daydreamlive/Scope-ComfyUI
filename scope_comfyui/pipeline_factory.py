@@ -539,6 +539,27 @@ def create_pipeline_class(
             self._last_frame_time = None
             self._has_completed_cycle = False
 
+        def _collect_audio_inputs(self, kwargs: dict[str, Any]) -> dict[int, dict] | None:
+            """Collect per-slot audio inputs from kwargs."""
+            audio_map: dict[int, dict] = {}
+            for audio_inp in self._parsed.subgraph.audio_inputs:
+                field_name = f"audio_input_{audio_inp.slot_idx}"
+                audio_path = kwargs.get(field_name)
+                audio = _prepare_audio_input(audio_path)
+                if audio is not None:
+                    audio_map[audio_inp.slot_idx] = audio
+            return audio_map or None
+
+        def _collect_float_inputs(self, kwargs: dict[str, Any]) -> dict[int, list[float]] | None:
+            """Collect per-slot float inputs from kwargs."""
+            float_map: dict[int, list[float]] = {}
+            for float_inp in self._parsed.subgraph.float_inputs:
+                field_name = f"float_values_{float_inp.slot_idx}"
+                floats = _prepare_float_input(kwargs.get(field_name))
+                if floats is not None:
+                    float_map[float_inp.slot_idx] = floats
+            return float_map or None
+
         def _call_audio(self, **kwargs: Any) -> dict:
             """Execute an audio pipeline workflow.
 
@@ -558,15 +579,9 @@ def create_pipeline_class(
                 # Return cached dummy frame
                 return {"video": self._cached_frames}
 
-            # Prepare audio and float inputs if provided
-            audio_path = kwargs.get("audio_input_path")
-            logger.info("_call_audio: audio_input_path=%r", audio_path)
-            input_audio = _prepare_audio_input(audio_path)
-            logger.info("_call_audio: input_audio is None: %s", input_audio is None)
-            if input_audio is not None:
-                logger.info("_call_audio: waveform shape=%s, sr=%s", input_audio["waveform"].shape, input_audio["sample_rate"])
-            logger.info("_call_audio: audio_ref_nodes=%s", self._prompt_template.audio_ref_nodes)
-            input_floats = _prepare_float_input(kwargs.get("float_values"))
+            # Prepare per-slot audio and float inputs
+            input_audio = self._collect_audio_inputs(kwargs)
+            input_floats = self._collect_float_inputs(kwargs)
 
             # Execute and get audio output
             audio_result = self._execute_and_extract(

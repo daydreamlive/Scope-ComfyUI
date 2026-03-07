@@ -439,8 +439,8 @@ def render_prompt(
     parsed: ParsedWorkflow,
     widget_values: dict[str, Any],
     input_images: dict[str, torch.Tensor] | None = None,
-    input_audio: dict | None = None,
-    input_floats: list[float] | None = None,
+    input_audio: dict[int, dict] | None = None,
+    input_floats: dict[int, list[float]] | None = None,
 ) -> tuple[dict[str, dict], str, list[str]]:
     """Apply runtime values to a pre-built prompt template.
 
@@ -454,8 +454,9 @@ def render_prompt(
         parsed: The parsed workflow (for promoted widget metadata).
         widget_values: Runtime values for promoted widgets, keyed by name.
         input_images: Optional mapping of input name -> image tensor (H, W, C).
-        input_audio: Optional audio dict {"waveform": Tensor, "sample_rate": int}.
-        input_floats: Optional float values list for curve injection.
+        input_audio: Optional mapping of slot_idx -> audio dict
+            {"waveform": Tensor, "sample_rate": int}.
+        input_floats: Optional mapping of slot_idx -> float values list.
 
     Returns:
         Tuple of (flat_prompt_dict, output_node_id, tensor_ids). The
@@ -485,17 +486,23 @@ def render_prompt(
     # Use content-based IDs so ComfyUI's node cache is preserved when the
     # same audio is passed across calls (avoids full re-execution).
     if input_audio and template.audio_ref_nodes:
-        for _slot_idx, tensor_node_id in template.audio_ref_nodes:
-            tid = _audio_content_id(input_audio, tensor_node_id)
-            store_tensor(tid, input_audio)
+        for slot_idx, tensor_node_id in template.audio_ref_nodes:
+            slot_audio = input_audio.get(slot_idx)
+            if slot_audio is None:
+                continue
+            tid = _audio_content_id(slot_audio, tensor_node_id)
+            store_tensor(tid, slot_audio)
             tensor_ids.append(tid)
             flat[tensor_node_id]["inputs"]["tensor_id"] = tid
 
     # Patch InputNode FLOAT connections (synthetic ScopeFloatInput nodes)
-    if input_floats is not None and template.float_ref_nodes:
-        for _slot_idx, tensor_node_id in template.float_ref_nodes:
-            tid = _float_content_id(input_floats, tensor_node_id)
-            store_tensor(tid, input_floats)
+    if input_floats and template.float_ref_nodes:
+        for slot_idx, tensor_node_id in template.float_ref_nodes:
+            slot_floats = input_floats.get(slot_idx)
+            if slot_floats is None:
+                continue
+            tid = _float_content_id(slot_floats, tensor_node_id)
+            store_tensor(tid, slot_floats)
             tensor_ids.append(tid)
             flat[tensor_node_id]["inputs"]["tensor_id"] = tid
 
@@ -525,8 +532,8 @@ def flatten_subgraph(
     parsed: ParsedWorkflow,
     widget_values: dict[str, Any],
     input_images: dict[str, torch.Tensor] | None = None,
-    input_audio: dict | None = None,
-    input_floats: list[float] | None = None,
+    input_audio: dict[int, dict] | None = None,
+    input_floats: dict[int, list[float]] | None = None,
 ) -> tuple[dict[str, dict], str, list[str]]:
     """Flatten a subgraph into a ComfyUI flat prompt dict.
 
@@ -538,8 +545,8 @@ def flatten_subgraph(
         parsed: The parsed workflow.
         widget_values: Runtime values for promoted widgets, keyed by widget name.
         input_images: Optional mapping of input name -> image tensor (H, W, C).
-        input_audio: Optional audio dict for AUDIO type inputs.
-        input_floats: Optional float values list for FLOAT type inputs.
+        input_audio: Optional mapping of slot_idx -> audio dict.
+        input_floats: Optional mapping of slot_idx -> float values list.
 
     Returns:
         Tuple of (flat_prompt_dict, output_node_id, tensor_ids).

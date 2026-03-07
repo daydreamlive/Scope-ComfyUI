@@ -145,23 +145,33 @@ def generate_config_class(parsed: ParsedWorkflow) -> type[BasePipelineConfig]:
         ),
     )
 
-    # Audio/float input fields for pipelines that have them
-    if parsed.subgraph.has_audio_input:
-        field_definitions["audio_input_path"] = (
+    # Audio input fields: one per AUDIO subgraph input slot
+    for i, audio_inp in enumerate(parsed.subgraph.audio_inputs):
+        field_name = f"audio_input_{audio_inp.slot_idx}"
+        label = audio_inp.name if audio_inp.name != f"input_{audio_inp.slot_idx}" else f"Audio Source {i + 1}"
+        field_definitions[field_name] = (
             str,
             Field(
                 default="",
-                description="Path to audio source WAV file",
-                json_schema_extra=ui_field_config(order=-5, label="Audio Source"),
+                description=f"Path to audio source WAV file ({label})",
+                json_schema_extra=ui_field_config(
+                    order=-5 - i, label=label, component="audio_source",
+                ),
             ),
         )
-    if parsed.subgraph.has_float_input:
-        field_definitions["float_values"] = (
+
+    # Float input fields: one per FLOAT subgraph input slot
+    for i, float_inp in enumerate(parsed.subgraph.float_inputs):
+        field_name = f"float_values_{float_inp.slot_idx}"
+        label = float_inp.name if float_inp.name != f"input_{float_inp.slot_idx}" else f"Float Curve {i + 1}"
+        field_definitions[field_name] = (
             list[float],
             Field(
                 default_factory=list,
-                description="Float curve values (sampled at 25fps)",
-                json_schema_extra=ui_field_config(order=-4, label="Float Curve"),
+                description=f"Float curve values sampled at 25fps ({label})",
+                json_schema_extra=ui_field_config(
+                    order=-4 - i, label=label, component="float_curve",
+                ),
             ),
         )
 
